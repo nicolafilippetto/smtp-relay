@@ -11,7 +11,7 @@ aiosmtpd==1.4.6
 msal==1.39.0
 
 # HTTP client used by the Graph wrapper.
-httpx==0.28.1
+httpx==0.29.0
 
 # ORM + async driver.
 # The [asyncio] extra installs greenlet, which SQLAlchemy's asyncio layer
@@ -20,7 +20,7 @@ SQLAlchemy[asyncio]==2.1.9
 aiosqlite==0.22.1
 
 # Password hashing (used to verify SMTP account passwords).
-bcrypt==5.0.0
+bcrypt==5.1.0
 
 # Fernet symmetric encryption for application secrets at rest.
 cryptography>=50.0.2
