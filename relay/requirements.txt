@@ -8,7 +8,7 @@
 aiosmtpd==1.4.6
 
 # Microsoft Authentication Library for Client Credentials Grant.
-msal==1.39.0
+msal==1.40.0
 
 # HTTP client used by the Graph wrapper.
 httpx==0.29.0
@@ -16,7 +16,7 @@ httpx==0.29.0
 # ORM + async driver.
 # The [asyncio] extra installs greenlet, which SQLAlchemy's asyncio layer
 # needs; SQLAlchemy 2.1+ no longer installs it by default.
-SQLAlchemy[asyncio]==2.1.9
+SQLAlchemy[asyncio]==2.1.10
 aiosqlite==0.22.1
 
 # Password hashing (used to verify SMTP account passwords).
