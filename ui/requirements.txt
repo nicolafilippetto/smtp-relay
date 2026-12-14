@@ -34,7 +34,10 @@ alembic==1.20.1
 bcrypt==5.1.0
 
 # Fernet symmetric encryption.
-cryptography>=50.0.2
+# Pinned exactly, like every other dependency: msal allows a wide range
+# (<54), so an open ">=" let a new major version slip in unannounced.
+# Dependabot proposes each update as its own PR (majors on their own).
+cryptography==51.0.1
 
 # TOTP (RFC 6238) + provisioning URI.
 pyotp==2.12.4

@@ -23,4 +23,7 @@ aiosqlite==0.22.1
 bcrypt==5.1.0
 
 # Fernet symmetric encryption for application secrets at rest.
-cryptography>=50.0.2
+# Pinned exactly, like every other dependency: msal allows a wide range
+# (<54), so an open ">=" let a new major version slip in unannounced.
+# Dependabot proposes each update as its own PR (majors on their own).
+cryptography==51.0.1
