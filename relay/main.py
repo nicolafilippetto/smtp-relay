@@ -21,6 +21,7 @@ import datetime as _dt
 import logging
 import os
 import signal
+import ssl
 from contextlib import suppress
 
 from aiosmtpd.controller import Controller
@@ -38,6 +39,7 @@ from common.models import (
 from .queue_manager import QueueWorker, prune_sent, recover_orphaned_sending
 from .smtp_handler import (
     CaseInsensitiveAuthSMTP,
+    ConnectionLimiter,
     RelayAuthenticator,
     RelayHandler,
     build_controller_kwargs,
@@ -57,6 +59,60 @@ def _configure_logging() -> None:
         level=level,
     )
     # aiosmtpd is chatty at DEBUG; keep it at the user-requested level.
+
+
+# -----------------------------------------------------------------------------
+# TLS (STARTTLS)
+# -----------------------------------------------------------------------------
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _build_tls_settings() -> dict:
+    """SMTP keyword arguments for STARTTLS, from the environment.
+
+    STARTTLS is offered when SMTP_TLS_CERT_FILE and SMTP_TLS_KEY_FILE point
+    to a PEM certificate (chain) and key. Then, by default, AUTH is only
+    accepted after STARTTLS (SMTP_AUTH_REQUIRE_TLS=1), so passwords never
+    cross the network in clear. SMTP_REQUIRE_STARTTLS=1 additionally
+    refuses every command but EHLO/STARTTLS/QUIT before TLS, which also
+    covers IP-whitelisted (no-AUTH) clients that can do TLS.
+
+    Without a certificate the relay behaves as before (plain SMTP, AUTH
+    allowed in clear) and logs a warning: only acceptable on a trusted LAN.
+    """
+    cert = os.environ.get("SMTP_TLS_CERT_FILE", "").strip()
+    key = os.environ.get("SMTP_TLS_KEY_FILE", "").strip()
+    if not cert or not key:
+        if cert or key:
+            raise RuntimeError(
+                "Set both SMTP_TLS_CERT_FILE and SMTP_TLS_KEY_FILE, or neither."
+            )
+        _log.warning(
+            "SMTP STARTTLS is not configured (SMTP_TLS_CERT_FILE / "
+            "SMTP_TLS_KEY_FILE): AUTH credentials and mail travel in clear "
+            "between clients and the relay."
+        )
+        return {"auth_require_tls": False}
+
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=cert, keyfile=key)
+    auth_require_tls = _env_flag("SMTP_AUTH_REQUIRE_TLS", True)
+    require_starttls = _env_flag("SMTP_REQUIRE_STARTTLS", False)
+    _log.info(
+        "SMTP STARTTLS enabled (AUTH requires TLS: %s, STARTTLS required: %s)",
+        auth_require_tls, require_starttls,
+    )
+    return {
+        "tls_context": ctx,
+        "auth_require_tls": auth_require_tls,
+        "require_starttls": require_starttls,
+    }
 
 
 # -----------------------------------------------------------------------------
@@ -248,17 +304,21 @@ async def _run() -> None:
     # before the worker starts leasing PENDING rows.
     await recover_orphaned_sending()
 
+    controller_kwargs = build_controller_kwargs()
+
     # Build and start the SMTP controller.
     from common.constants import SMTP_MAX_RECIPIENTS_DEFAULT
 
+    max_message_size = controller_kwargs["max_size"]
     handler = RelayHandler(
-        max_message_size=int(os.environ.get("SMTP_MAX_MESSAGE_SIZE", "31457280")),
+        max_message_size=max_message_size,
         max_recipients=int(
             os.environ.get("SMTP_MAX_RECIPIENTS", str(SMTP_MAX_RECIPIENTS_DEFAULT))
         ),
     )
     authenticator = RelayAuthenticator()
-    controller_kwargs = build_controller_kwargs()
+    limiter = ConnectionLimiter.from_env()
+    tls_kwargs = _build_tls_settings()
 
     # Custom Controller that instantiates our SMTP subclass
     # (case-insensitive AUTH mechanism parsing). Without this, Windows
@@ -266,7 +326,9 @@ async def _run() -> None:
     # aiosmtpd 1.4.6 because its mechanism lookup is case-sensitive.
     class _Controller(Controller):
         def factory(self):
-            return CaseInsensitiveAuthSMTP(self.handler, **self.SMTP_kwargs)
+            return CaseInsensitiveAuthSMTP(
+                self.handler, limiter=limiter, **self.SMTP_kwargs
+            )
 
     controller = _Controller(
         handler,
@@ -274,7 +336,10 @@ async def _run() -> None:
         port=controller_kwargs["port"],
         authenticator=authenticator,
         auth_required=False,  # whitelisted IPs skip AUTH; we gate in handlers
-        auth_require_tls=False,  # caller-facing TLS is optional on internal LAN
+        # Enforced by aiosmtpd while DATA is read (and advertised as SIZE),
+        # so an oversized message is refused without being buffered whole.
+        data_size_limit=max_message_size or None,
+        **tls_kwargs,
     )
     controller.start()
     _log.info(

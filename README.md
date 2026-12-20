@@ -403,6 +403,19 @@ docker run --rm \
 docker compose restart nginx
 ```
 
+**SMTP STARTTLS:** by default the relay speaks plain SMTP, so SMTP AUTH
+passwords and mail cross the network in clear — acceptable only on a trusted
+segment. To offer STARTTLS, mount a PEM certificate chain and key into the
+relay container (read-only, readable by its non-root user) and set
+`SMTP_TLS_CERT_FILE` / `SMTP_TLS_KEY_FILE` in `.env` to their paths inside the
+container. AUTH is then accepted only after STARTTLS (`SMTP_AUTH_REQUIRE_TLS=1`,
+the default); `SMTP_REQUIRE_STARTTLS=1` also refuses mail from IP-whitelisted
+clients that do not switch to TLS.
+
+**SMTP connection caps:** `SMTP_MAX_CONNECTIONS` (default 200) and
+`SMTP_MAX_CONNECTIONS_PER_IP` (default 20) limit concurrent connections; extra
+ones get `421` and are closed. `0` disables a cap.
+
 **Containers run unprivileged:** every service (UI, relay, nginx) runs as a
 non-root user with `cap_drop: ALL`, `no-new-privileges`, and a read-only root
 filesystem. nginx uses the `nginx/nginx-unprivileged` image (uid 101) and
