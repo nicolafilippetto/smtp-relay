@@ -33,6 +33,7 @@ from .routers import (
     enterprise_apps as enterprise_apps_router,
     queue as queue_router,
     smtp_accounts as smtp_accounts_router,
+    smtp_tls as smtp_tls_router,
     users as users_router,
 )
 from .templating import render
@@ -99,6 +100,7 @@ def create_app() -> FastAPI:
     app.include_router(config_router.router)
     app.include_router(enterprise_apps_router.router)
     app.include_router(smtp_accounts_router.router)
+    app.include_router(smtp_tls_router.router)
     app.include_router(queue_router.router)
     app.include_router(archive_router.router)
     app.include_router(audit_router.router)

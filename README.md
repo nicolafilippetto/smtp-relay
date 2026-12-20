@@ -405,16 +405,17 @@ docker compose restart nginx
 
 **SMTP STARTTLS:** by default the relay speaks plain SMTP, so SMTP AUTH
 passwords and mail cross the network in clear — acceptable only on a trusted
-segment. To offer STARTTLS, mount a PEM certificate chain and key into the
-relay container (read-only, readable by its non-root user) and set
-`SMTP_TLS_CERT_FILE` / `SMTP_TLS_KEY_FILE` in `.env` to their paths inside the
-container. AUTH is then accepted only after STARTTLS (`SMTP_AUTH_REQUIRE_TLS=1`,
-the default); `SMTP_REQUIRE_STARTTLS=1` also refuses mail from IP-whitelisted
-clients that do not switch to TLS.
+segment. In the admin panel, *Configuration → SMTP TLS*, paste a PEM
+certificate chain and private key (or generate a self-signed certificate for
+clients that do not verify it) and enable STARTTLS. AUTH is then accepted only
+after STARTTLS (on by default); you can also require STARTTLS from every
+client, IP-whitelisted ones included. The key is stored encrypted, and the
+relay applies changes to new connections within about 10 seconds, without a
+restart. The daily digest warns before the certificate expires.
 
-**SMTP connection caps:** `SMTP_MAX_CONNECTIONS` (default 200) and
-`SMTP_MAX_CONNECTIONS_PER_IP` (default 20) limit concurrent connections; extra
-ones get `421` and are closed. `0` disables a cap.
+**SMTP connection caps:** *Configuration → Settings → SMTP connections* limits
+concurrent connections in total (default 200) and per source IP (default 20);
+extra ones get `421` and are closed. `0` disables a cap.
 
 **Containers run unprivileged:** every service (UI, relay, nginx) runs as a
 non-root user with `cap_drop: ALL`, `no-new-privileges`, and a read-only root

@@ -155,6 +155,41 @@ def secret_expiry_section(
     )
 
 
+def smtp_tls_expiry_section(
+    settings: Settings, today: _dt.date, threshold_days: int
+) -> DigestSection | None:
+    """Section if the SMTP STARTTLS certificate in use expires soon or has."""
+    if not settings.smtp_tls_enabled or not settings.smtp_tls_cert_pem:
+        return None
+    from .smtp_tls import cert_info  # local: keeps cryptography x509 off the hot path
+
+    try:
+        expiry = cert_info(settings.smtp_tls_cert_pem).not_after.date()
+    except ValueError:
+        return None
+    days = (expiry - today).days
+    if days > threshold_days:
+        return None
+    hint = "Upload or generate a new one on Configuration → SMTP TLS."
+    if days < 0:
+        return DigestSection(
+            title="SMTP TLS certificate EXPIRED",
+            body=(
+                f"The STARTTLS certificate expired on {expiry.isoformat()} "
+                f"({-days} day(s) ago). Clients that verify it now refuse to "
+                f"connect over TLS.\n\n{hint}\n"
+            ),
+            severity="err",
+        )
+    return DigestSection(
+        title=f"SMTP TLS certificate expires in {days} day(s)",
+        body=(
+            f"The STARTTLS certificate expires on {expiry.isoformat()}. {hint}\n"
+        ),
+        severity="err" if days == 0 else "warn",
+    )
+
+
 async def _dead_queue_section(s) -> DigestSection | None:
     n = await s.scalar(
         select(func.count(MailQueue.id)).where(
@@ -831,6 +866,11 @@ async def _collect_digest_sections(now: _dt.datetime) -> list[DigestSection]:
                 )
                 if sec:
                     sections.append(sec)
+            sec = smtp_tls_expiry_section(
+                settings, today, settings.alert_secret_expiry_days
+            )
+            if sec:
+                sections.append(sec)
         if settings.alert_dead_queue:
             sec = await _dead_queue_section(s)
             if sec:

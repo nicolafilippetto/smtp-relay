@@ -80,7 +80,7 @@
       <legend>Schedule</legend>
       <div class="grid grid-2">
         <label>
-          Secret expiry warning (days before)
+          Secret / certificate expiry warning (days before)
           <input type="number" name="alert_secret_expiry_days" min="1" max="365"
                  value="{{ row.alert_secret_expiry_days if row else 30 }}">
         </label>
@@ -103,7 +103,7 @@
       <label class="check">
         <input type="checkbox" name="alert_secret_expiry"
                {% if (not row) or row.alert_secret_expiry %}checked{% endif %}>
-        Application secret expiring or expired
+        Application secret or SMTP TLS certificate expiring or expired
       </label>
       <label class="check">
         <input type="checkbox" name="alert_dead_queue"

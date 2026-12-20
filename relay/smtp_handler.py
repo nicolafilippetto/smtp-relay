@@ -86,7 +86,9 @@ class ConnectionLimiter:
     """Caps concurrent SMTP connections, in total and per source IP.
 
     Only ever touched from the aiosmtpd controller's event loop (a single
-    thread), so plain counters need no lock. 0 disables a cap.
+    thread), so plain counters need no lock. 0 disables a cap. The caps are
+    updated from the UI settings before each new connection (see
+    relay.main), so a change applies to new connections only.
     """
 
     def __init__(self, *, max_total: int, max_per_ip: int) -> None:
@@ -111,13 +113,6 @@ class ConnectionLimiter:
             self._by_ip[ip] = left
         else:
             self._by_ip.pop(ip, None)
-
-    @classmethod
-    def from_env(cls) -> "ConnectionLimiter":
-        return cls(
-            max_total=int(os.environ.get("SMTP_MAX_CONNECTIONS", "200")),
-            max_per_ip=int(os.environ.get("SMTP_MAX_CONNECTIONS_PER_IP", "20")),
-        )
 
 
 class _PendingAuth:

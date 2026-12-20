@@ -153,6 +153,10 @@ class SettingsIn(BaseModel):
     rate_limit_threshold: int = Field(ge=1, le=100_000, default=10)
     rate_limit_window_sec: int = Field(ge=1, le=86_400, default=60)
 
+    # Concurrent SMTP connection caps (0 = unlimited).
+    smtp_max_connections: int = Field(ge=0, le=100_000, default=200)
+    smtp_max_connections_per_ip: int = Field(ge=0, le=100_000, default=20)
+
 
 class CidrIn(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
@@ -330,6 +334,8 @@ def settings_form(
     rate_limit_scope: str = Form("both"),
     rate_limit_threshold: int = Form(10),
     rate_limit_window_sec: int = Form(60),
+    smtp_max_connections: int = Form(200),
+    smtp_max_connections_per_ip: int = Form(20),
 ) -> SettingsIn:
     return SettingsIn(
         smtp_auth_local_enabled=smtp_auth_local_enabled,
@@ -345,6 +351,8 @@ def settings_form(
         rate_limit_scope=rate_limit_scope,
         rate_limit_threshold=rate_limit_threshold,
         rate_limit_window_sec=rate_limit_window_sec,
+        smtp_max_connections=smtp_max_connections,
+        smtp_max_connections_per_ip=smtp_max_connections_per_ip,
     )
 
 
