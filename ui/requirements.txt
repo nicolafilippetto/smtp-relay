@@ -5,8 +5,8 @@
 # =============================================================================
 
 # Web framework + ASGI server.
-fastapi==0.166.0
-uvicorn[standard]==0.56.0
+fastapi==0.168.1
+uvicorn[standard]==0.58.0
 
 # Pydantic 2 is required by FastAPI 0.136; pinned explicitly for clarity.
 pydantic==2.14.4
@@ -40,10 +40,10 @@ bcrypt==5.1.0
 cryptography==51.0.1
 
 # TOTP (RFC 6238) + provisioning URI.
-pyotp==2.12.4
+pyotp==2.12.5
 
 # QR-code rendering (SVG) for TOTP enrolment.
-qrcode==8.2
+qrcode==8.3.1
 
 # Microsoft Graph stack (used by the "test connection" button).
 msal==1.40.0
