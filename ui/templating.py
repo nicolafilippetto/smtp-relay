@@ -1,7 +1,7 @@
 """Jinja2 environment shared by all routers.
 
 The single environment provides:
-  - autoescape on .html / .xml
+  - autoescape on every template
   - a `csrf_token` context variable (pulled from the request cookie)
   - formatting filters used by the templates
 """
@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import Environment, FileSystemLoader
 
 from common.resources import resource_path
 
@@ -26,9 +26,12 @@ from .security import CSRF_COOKIE
 # under ``sys._MEIPASS`` when running as a frozen Windows executable.
 _templates_dir = resource_path("ui", "templates")
 
+# Autoescape is on for every template, whatever its extension (all of them
+# are HTML today). The only unescaped output is `qr_svg|safe` on the TOTP
+# enrolment page, an SVG generated server-side by the qrcode library.
 _env = Environment(
     loader=FileSystemLoader(str(_templates_dir)),
-    autoescape=select_autoescape(("html", "xml")),
+    autoescape=True,
     trim_blocks=True,
     lstrip_blocks=True,
 )

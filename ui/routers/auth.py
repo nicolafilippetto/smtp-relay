@@ -19,6 +19,7 @@ before the dashboard unlocks.
 
 from __future__ import annotations
 
+import datetime as _dt
 import hmac
 import io
 import logging
@@ -48,13 +49,16 @@ from common.passwords import DUMMY_PASSWORD_HASH, hash_password, verify_password
 from ..config import get_settings
 from ..security import (
     CSRF_COOKIE,
+    PARTIAL_SESSION_MAX_AGE_SECONDS,
     SESSION_COOKIE,
     SessionPayload,
     current_session,
     encode_session,
     issue_csrf_token,
+    load_session_user,
     require_csrf,
     require_user,
+    session_for,
 )
 from ..templating import render
 
@@ -71,15 +75,7 @@ def _set_session_cookies(
     response: Response, payload: SessionPayload
 ) -> None:
     settings = get_settings()
-    response.set_cookie(
-        SESSION_COOKIE,
-        encode_session(payload),
-        max_age=settings.session_lifetime_seconds,
-        httponly=True,
-        secure=settings.cookie_secure,
-        samesite="strict",
-        path="/",
-    )
+    _set_session_cookie_only(response, payload)
     response.set_cookie(
         CSRF_COOKIE,
         issue_csrf_token(),
@@ -95,6 +91,32 @@ def _set_session_cookies(
     )
 
 
+def _set_session_cookie_only(
+    response: Response, payload: SessionPayload
+) -> None:
+    """Set the session cookie alone, keeping the current CSRF cookie.
+
+    Used on its own when the credential fingerprint changes mid-flow
+    (password change, TOTP secret generation) on a page whose form already
+    carries the current CSRF token. A password-only session is short-lived
+    (also enforced server-side in decode_session); its cookie expires with it.
+    """
+    settings = get_settings()
+    response.set_cookie(
+        SESSION_COOKIE,
+        encode_session(payload),
+        max_age=(
+            settings.session_lifetime_seconds
+            if payload.totp_passed
+            else PARTIAL_SESSION_MAX_AGE_SECONDS
+        ),
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="strict",
+        path="/",
+    )
+
+
 def _clear_session_cookies(response: Response) -> None:
     for name in (SESSION_COOKIE, CSRF_COOKIE):
         response.delete_cookie(name, path="/")
@@ -102,6 +124,47 @@ def _clear_session_cookies(response: Response) -> None:
 
 def _client_ip(request: Request) -> str:
     return get_remote_address(request) or ""
+
+
+async def _totp_blocked(s, ip: str, user: User) -> bool:
+    """True if TOTP attempts are currently refused for this IP or user."""
+    if ip and await is_banned(s, kind=BanKind.UI, scope=BanScope.IP, value=ip):
+        return True
+    return await is_banned(
+        s, kind=BanKind.UI, scope=BanScope.USERNAME, value=user.username
+    )
+
+
+async def _record_totp_failure(s, ip: str, user: User) -> None:
+    """Count a wrong TOTP code against both the IP and the user.
+
+    The username-scoped ban only exists for the TOTP step: reaching it
+    already requires the correct password, so unlike the password step it
+    cannot be used by an anonymous attacker to lock an account out, while it
+    stops a password holder from brute-forcing the 6-digit code from many
+    IP addresses.
+    """
+    settings = get_settings()
+    if ip:
+        await record_failure(
+            s,
+            kind=BanKind.UI,
+            scope=BanScope.IP,
+            value=ip,
+            source_ip=ip,
+            threshold=settings.ui_login_ban_threshold,
+            duration_min=settings.ui_login_ban_duration_min,
+        )
+    await record_failure(
+        s,
+        kind=BanKind.UI,
+        scope=BanScope.USERNAME,
+        value=user.username,
+        source_ip=ip or None,
+        threshold=settings.ui_login_ban_threshold,
+        duration_min=settings.ui_login_ban_duration_min,
+        reason="Too many failed TOTP attempts",
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -303,10 +366,12 @@ async def login_submit(
             )
 
         # Password OK. Issue a partially-authenticated session cookie.
-        assert user is not None
-        payload = SessionPayload(
-            user_id=user.id, username=user.username, totp_passed=False
-        )
+        if user is None:  # unreachable: ok is only True for a real user
+            return RedirectResponse("/login", status_code=303)
+        payload = session_for(user, totp_passed=False)
+        # Only a user who never completed enrolment may (re-)enrol. Once
+        # enrolled, the TOTP challenge is the only way forward.
+        needs_enrolment = user.totp_enrolled_at is None
 
     # Decide redirect target.
     # TOTP comes first in every case: require_user() refuses any session
@@ -314,10 +379,7 @@ async def login_submit(
     # (including /account/password) would redirect back to /login and
     # create a loop. Only after the TOTP challenge do we honor
     # must_change_password.
-    if user.totp_secret is None:
-        target = "/login/totp/enrol"
-    else:
-        target = "/login/totp"
+    target = "/login/totp/enrol" if needs_enrolment else "/login/totp"
     response = RedirectResponse(target, status_code=303)
     _set_session_cookies(response, payload)
     return response
@@ -338,9 +400,14 @@ async def totp_enrol_form(
         return RedirectResponse("/dashboard", status_code=303)
 
     async with session_scope() as s:
-        user = await s.get(User, session.user_id)
+        user = await load_session_user(s, session)
         if user is None:
-            return RedirectResponse("/login", status_code=303)
+            return _back_to_login()
+        if user.totp_enrolled_at is not None:
+            # Already enrolled: the secret must never be shown again, or a
+            # password alone would be enough to read it and pass the TOTP
+            # step (MFA bypass). Re-enrolment needs a TOTP reset first.
+            return RedirectResponse("/login/totp", status_code=303)
         if user.totp_secret is None:
             plain = pyotp.random_base32()
             user.totp_secret = _encrypt_totp_secret(plain)
@@ -349,16 +416,21 @@ async def totp_enrol_form(
             plain = _load_totp_secret(user.totp_secret)
         secret = plain
         username = user.username
+        # The stored secret is part of the session fingerprint: re-issue the
+        # password-only session so it stays valid for the next step.
+        payload = session_for(user, totp_passed=False)
 
     uri = pyotp.totp.TOTP(secret).provisioning_uri(
         name=username, issuer_name=get_settings().app_name
     )
     svg = _qr_svg(uri)
-    return render(
+    response = render(
         request,
         "totp_enrol.html",
         {"secret": secret, "qr_svg": svg, "error": None},
     )
+    _set_session_cookie_only(response, payload)
+    return response
 
 
 @router.post("/login/totp/enrol", include_in_schema=False)
@@ -374,53 +446,51 @@ async def totp_enrol_submit(
     if session is None:
         return RedirectResponse("/login", status_code=303)
 
+    ip = _client_ip(request)
+
     async with session_scope() as s:
-        user = await s.get(User, session.user_id)
+        user = await load_session_user(s, session)
         if user is None or user.totp_secret is None:
-            return RedirectResponse("/login", status_code=303)
+            return _back_to_login()
+        if user.totp_enrolled_at is not None:
+            return RedirectResponse("/login/totp", status_code=303)
+        if await _totp_blocked(s, ip, user):
+            return _enrol_page(
+                request, user,
+                error="Too many failed attempts. Try again later.",
+                status_code=429,
+            )
         if not _verify_totp_consume(user, code):
             await audit_record(
                 s,
                 event_type=AuditEventType.TOTP_FAIL,
                 outcome=AuditOutcome.FAILURE,
                 username=user.username,
-                source_ip=_client_ip(request),
+                source_ip=ip,
                 details={"stage": "enrolment"},
             )
-            import datetime as _dt
-            # Reshow the form with the same QR (decrypt the stored secret).
-            plain = _load_totp_secret(user.totp_secret)
-            uri = pyotp.totp.TOTP(plain).provisioning_uri(
-                name=user.username, issuer_name=get_settings().app_name
-            )
-            return render(
-                request,
-                "totp_enrol.html",
-                {
-                    "secret": plain,
-                    "qr_svg": _qr_svg(uri),
-                    "error": "Incorrect code. Try again.",
-                },
+            await _record_totp_failure(s, ip, user)
+            # Reshow the form with the same QR (not enrolled yet).
+            return _enrol_page(
+                request, user, error="Incorrect code. Try again.",
                 status_code=400,
             )
 
-        import datetime as _dt
-        user.totp_enrolled_at = _dt.datetime.utcnow()
-        payload = SessionPayload(
-            user_id=user.id, username=user.username, totp_passed=True
+        user.totp_enrolled_at = _dt.datetime.now(_dt.timezone.utc).replace(
+            tzinfo=None
         )
+        payload = session_for(user, totp_passed=True)
         await audit_record(
             s,
             event_type=AuditEventType.LOGIN_OK,
             outcome=AuditOutcome.SUCCESS,
             username=user.username,
-            source_ip=_client_ip(request),
+            source_ip=ip,
             details={"stage": "enrolment"},
         )
+        must_change = user.must_change_password
 
-    target = "/account/password" if (
-        await _user_must_change_password(session.user_id)
-    ) else "/dashboard"
+    target = "/account/password" if must_change else "/dashboard"
     response = RedirectResponse(target, status_code=303)
     _set_session_cookies(response, payload)
     return response
@@ -439,6 +509,12 @@ async def totp_form(
         return RedirectResponse("/login", status_code=303)
     if session.totp_passed:
         return RedirectResponse("/dashboard", status_code=303)
+    async with session_scope() as s:
+        user = await load_session_user(s, session)
+        if user is None:
+            return _back_to_login()
+        if user.totp_enrolled_at is None:
+            return RedirectResponse("/login/totp/enrol", status_code=303)
     return render(request, "totp.html", {"error": None})
 
 
@@ -456,12 +532,30 @@ async def totp_submit(
         return RedirectResponse("/login", status_code=303)
 
     ip = _client_ip(request)
-    settings = get_settings()
 
     async with session_scope() as s:
-        user = await s.get(User, session.user_id)
+        user = await load_session_user(s, session)
         if user is None or user.totp_secret is None:
-            return RedirectResponse("/login", status_code=303)
+            return _back_to_login()
+        if user.totp_enrolled_at is None:
+            return RedirectResponse("/login/totp/enrol", status_code=303)
+
+        # Checked before the code, so a banned client cannot keep guessing.
+        if await _totp_blocked(s, ip, user):
+            await audit_record(
+                s,
+                event_type=AuditEventType.TOTP_FAIL,
+                outcome=AuditOutcome.FAILURE,
+                username=user.username,
+                source_ip=ip,
+                details={"blocked": "ban"},
+            )
+            return render(
+                request,
+                "totp.html",
+                {"error": "Too many failed attempts. Try again later."},
+                status_code=429,
+            )
 
         valid = _verify_totp_consume(user, code)
         if not valid:
@@ -472,16 +566,7 @@ async def totp_submit(
                 username=user.username,
                 source_ip=ip,
             )
-            if ip:
-                await record_failure(
-                    s,
-                    kind=BanKind.UI,
-                    scope=BanScope.IP,
-                    value=ip,
-                    source_ip=ip,
-                    threshold=settings.ui_login_ban_threshold,
-                    duration_min=settings.ui_login_ban_duration_min,
-                )
+            await _record_totp_failure(s, ip, user)
             return render(
                 request,
                 "totp.html",
@@ -489,9 +574,7 @@ async def totp_submit(
                 status_code=400,
             )
 
-        payload = SessionPayload(
-            user_id=user.id, username=user.username, totp_passed=True
-        )
+        payload = session_for(user, totp_passed=True)
         await audit_record(
             s,
             event_type=AuditEventType.LOGIN_OK,
@@ -584,6 +667,9 @@ async def password_submit(
         was_forced_change = user.must_change_password
         user.password_hash = hash_password(new_password)
         user.must_change_password = False
+        # The new hash changes the credential fingerprint, which revokes
+        # every other session of this user; re-issue this one.
+        new_payload = session_for(user, totp_passed=True)
         # NB: kept as raw audit_record because _client_ip() respects the
         # X-Forwarded-For header (via slowapi.get_remote_address), while
         # audit_config_change() always uses request.client.host directly.
@@ -599,19 +685,37 @@ async def password_submit(
         )
     # After the forced first-login change, land on the dashboard; for a
     # voluntary change from the account page, stay there with a confirmation.
-    if was_forced_change:
-        return RedirectResponse("/dashboard", status_code=303)
-    return RedirectResponse("/account?saved=1", status_code=303)
+    target = "/dashboard" if was_forced_change else "/account?saved=1"
+    response = RedirectResponse(target, status_code=303)
+    _set_session_cookie_only(response, new_payload)
+    return response
 
 
 # -----------------------------------------------------------------------------
 # Helpers
 # -----------------------------------------------------------------------------
 
-async def _user_must_change_password(user_id: int) -> bool:
-    async with session_scope() as s:
-        u = await s.get(User, user_id)
-        return bool(u and u.must_change_password)
+def _back_to_login() -> RedirectResponse:
+    """Drop a session that is no longer valid and restart the login."""
+    response = RedirectResponse("/login", status_code=303)
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return response
+
+
+def _enrol_page(
+    request: Request, user: User, *, error: str | None, status_code: int
+) -> Response:
+    """Render the enrolment form for a user who has NOT finished enrolling."""
+    plain = _load_totp_secret(user.totp_secret)
+    uri = pyotp.totp.TOTP(plain).provisioning_uri(
+        name=user.username, issuer_name=get_settings().app_name
+    )
+    return render(
+        request,
+        "totp_enrol.html",
+        {"secret": plain, "qr_svg": _qr_svg(uri), "error": error},
+        status_code=status_code,
+    )
 
 
 def _qr_svg(uri: str) -> str:

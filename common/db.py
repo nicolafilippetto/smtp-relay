@@ -78,7 +78,8 @@ def get_engine() -> AsyncEngine:
 def get_sessionmaker() -> async_sessionmaker[AsyncSession]:
     if _sessionmaker is None:
         get_engine()
-    assert _sessionmaker is not None
+    if _sessionmaker is None:  # get_engine() always sets it
+        raise RuntimeError("Database session factory is not initialised.")
     return _sessionmaker
 
 
