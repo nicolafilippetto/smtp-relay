@@ -398,6 +398,8 @@ async def settings_save(
     rate_limit_scope: str = Form("both"),
     rate_limit_threshold: int = Form(10),
     rate_limit_window_sec: int = Form(60),
+    smtp_max_connections: int = Form(200),
+    smtp_max_connections_per_ip: int = Form(20),
     session: SessionPayload = Depends(require_user),
 ):
     try:
@@ -415,6 +417,8 @@ async def settings_save(
             rate_limit_scope=rate_limit_scope,
             rate_limit_threshold=rate_limit_threshold,
             rate_limit_window_sec=rate_limit_window_sec,
+            smtp_max_connections=smtp_max_connections,
+            smtp_max_connections_per_ip=smtp_max_connections_per_ip,
         )
     except ValidationError as exc:
         async with session_scope() as s:
@@ -471,6 +475,8 @@ async def settings_save(
         row.rate_limit_scope = data.rate_limit_scope
         row.rate_limit_threshold = data.rate_limit_threshold
         row.rate_limit_window_sec = data.rate_limit_window_sec
+        row.smtp_max_connections = data.smtp_max_connections
+        row.smtp_max_connections_per_ip = data.smtp_max_connections_per_ip
 
         await audit_config_change(
             s, session, request,
@@ -484,6 +490,8 @@ async def settings_save(
                 "auth_local": data.smtp_auth_local_enabled,
                 "whitelist": data.smtp_whitelist_enabled,
                 "log_mail_contents": data.log_mail_contents,
+                "max_connections": data.smtp_max_connections,
+                "max_connections_per_ip": data.smtp_max_connections_per_ip,
             },
         )
     return RedirectResponse("/config/settings?saved=1", status_code=303)

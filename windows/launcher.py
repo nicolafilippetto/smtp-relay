@@ -189,20 +189,40 @@ def cmd_ui(_args: argparse.Namespace) -> int:
     if getattr(sys, "frozen", False):
         try:
             panel_file = Path(sys.executable).resolve().parent.parent / "panel.url"
+            scheme = (
+                "https" if os.environ.get("SMTP_UI_TLS_CERT_FILE", "").strip()
+                else "http"
+            )
             panel_file.write_text(
-                "[InternetShortcut]\nURL=http://127.0.0.1:%d\n" % port,
+                "[InternetShortcut]\nURL=%s://127.0.0.1:%d\n" % (scheme, port),
                 encoding="ascii",
             )
         except Exception:
             pass
 
-    # The native-Windows panel is plain HTTP. Browsers only send Secure cookies
-    # over HTTPS (localhost excepted), so when we serve the LAN we must NOT mark
-    # the session/CSRF cookies Secure — otherwise non-localhost clients lose
-    # their cookie and every POST fails with "session expired". Set this BEFORE
-    # importing ui.main, because get_settings() caches the value at import time.
-    if listens_beyond_loopback:
+    # Optional HTTPS: SMTP_UI_TLS_CERT_FILE + SMTP_UI_TLS_KEY_FILE (PEM). Without
+    # them the panel is plain HTTP, which on the LAN sends the password, the
+    # TOTP code and the session cookie in clear.
+    tls_cert = os.environ.get("SMTP_UI_TLS_CERT_FILE", "").strip()
+    tls_key = os.environ.get("SMTP_UI_TLS_KEY_FILE", "").strip()
+    if bool(tls_cert) != bool(tls_key):
+        print("Set both SMTP_UI_TLS_CERT_FILE and SMTP_UI_TLS_KEY_FILE, or neither.")
+        return 1
+    use_tls = bool(tls_cert)
+
+    # Browsers only send Secure cookies over HTTPS (localhost excepted), so when
+    # we serve the LAN over plain HTTP we must NOT mark the session/CSRF cookies
+    # Secure — otherwise non-localhost clients lose their cookie and every POST
+    # fails with "session expired". Set this BEFORE importing ui.main, because
+    # get_settings() caches the value at import time.
+    if listens_beyond_loopback and not use_tls:
         os.environ.setdefault("SMTP_UI_COOKIE_SECURE", "0")
+        print(
+            "WARNING: the admin panel is served over plain HTTP on the LAN; "
+            "credentials and session cookies travel in clear. Set "
+            "SMTP_UI_TLS_CERT_FILE and SMTP_UI_TLS_KEY_FILE to enable HTTPS.",
+            file=sys.stderr,
+        )
 
     import uvicorn
 
@@ -220,9 +240,11 @@ def cmd_ui(_args: argparse.Namespace) -> int:
         port=port,
         log_config=str(resource_path("ui", "log_config.json")),
         server_header=False,  # do not advertise the server software
-        # No SSL and no proxy headers (no nginx on Windows). The real client IP
-        # is the socket peer, which is exactly what the private-network guard
-        # needs — so we must NOT trust X-Forwarded-* here.
+        # No proxy headers (no nginx on Windows). The real client IP is the
+        # socket peer, which is exactly what the private-network guard needs —
+        # so we must NOT trust X-Forwarded-* here.
+        ssl_certfile=tls_cert or None,
+        ssl_keyfile=tls_key or None,
     )
     uvicorn.Server(config).run()
     return 0

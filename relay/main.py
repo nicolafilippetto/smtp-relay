@@ -36,8 +36,10 @@ from common.models import (
 )
 
 from .queue_manager import QueueWorker, prune_sent, recover_orphaned_sending
+from .runtime_config import ListenerConfigHolder
 from .smtp_handler import (
     CaseInsensitiveAuthSMTP,
+    ConnectionLimiter,
     RelayAuthenticator,
     RelayHandler,
     build_controller_kwargs,
@@ -248,17 +250,25 @@ async def _run() -> None:
     # before the worker starts leasing PENDING rows.
     await recover_orphaned_sending()
 
+    controller_kwargs = build_controller_kwargs()
+
     # Build and start the SMTP controller.
     from common.constants import SMTP_MAX_RECIPIENTS_DEFAULT
 
+    max_message_size = controller_kwargs["max_size"]
     handler = RelayHandler(
-        max_message_size=int(os.environ.get("SMTP_MAX_MESSAGE_SIZE", "31457280")),
+        max_message_size=max_message_size,
         max_recipients=int(
             os.environ.get("SMTP_MAX_RECIPIENTS", str(SMTP_MAX_RECIPIENTS_DEFAULT))
         ),
     )
     authenticator = RelayAuthenticator()
-    controller_kwargs = build_controller_kwargs()
+    # STARTTLS and connection caps come from the settings row (edited in the
+    # UI) and are re-read every few seconds; each new connection uses the
+    # latest snapshot, so changes need no restart.
+    listener_cfg = ListenerConfigHolder()
+    await listener_cfg.refresh()
+    limiter = ConnectionLimiter(max_total=0, max_per_ip=0)
 
     # Custom Controller that instantiates our SMTP subclass
     # (case-insensitive AUTH mechanism parsing). Without this, Windows
@@ -266,7 +276,15 @@ async def _run() -> None:
     # aiosmtpd 1.4.6 because its mechanism lookup is case-sensitive.
     class _Controller(Controller):
         def factory(self):
-            return CaseInsensitiveAuthSMTP(self.handler, **self.SMTP_kwargs)
+            # Called once per new connection, on the controller's loop.
+            cfg = listener_cfg.current
+            limiter.max_total = cfg.max_connections
+            limiter.max_per_ip = cfg.max_connections_per_ip
+            return CaseInsensitiveAuthSMTP(
+                self.handler,
+                limiter=limiter,
+                **{**self.SMTP_kwargs, **cfg.smtp_kwargs()},
+            )
 
     controller = _Controller(
         handler,
@@ -274,7 +292,9 @@ async def _run() -> None:
         port=controller_kwargs["port"],
         authenticator=authenticator,
         auth_required=False,  # whitelisted IPs skip AUTH; we gate in handlers
-        auth_require_tls=False,  # caller-facing TLS is optional on internal LAN
+        # Enforced by aiosmtpd while DATA is read (and advertised as SIZE),
+        # so an oversized message is refused without being buffered whole.
+        data_size_limit=max_message_size or None,
     )
     controller.start()
     _log.info(
@@ -290,6 +310,9 @@ async def _run() -> None:
     hb_task = asyncio.create_task(_heartbeat_loop(started_at, stop), name="heartbeat")
     prune_task = asyncio.create_task(_pruner_loop(stop), name="pruner")
     alert_task = asyncio.create_task(_alert_loop(stop), name="alerts")
+    cfg_task = asyncio.create_task(
+        listener_cfg.refresh_loop(stop), name="listener-config"
+    )
 
     # Signal handling.
     loop = asyncio.get_running_loop()
@@ -313,7 +336,8 @@ async def _run() -> None:
         hb_task.cancel()
         prune_task.cancel()
         alert_task.cancel()
-        for t in (hb_task, prune_task, alert_task):
+        cfg_task.cancel()
+        for t in (hb_task, prune_task, alert_task, cfg_task):
             with suppress(Exception):
                 await t
         await dispose_engine()

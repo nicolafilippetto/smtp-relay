@@ -47,6 +47,27 @@
     </fieldset>
 
     <fieldset>
+      <legend>SMTP connections</legend>
+      <div class="grid grid-2">
+        <label>
+          Max concurrent connections
+          <input type="number" name="smtp_max_connections" min="0" max="100000"
+                 value="{{ row.smtp_max_connections if row else 200 }}">
+        </label>
+        <label>
+          Max concurrent connections per source IP
+          <input type="number" name="smtp_max_connections_per_ip" min="0" max="100000"
+                 value="{{ row.smtp_max_connections_per_ip if row else 20 }}">
+        </label>
+      </div>
+      <p class="small muted">
+        Extra connections are answered <code>421 4.7.0 Too many connections</code>
+        and closed. <code>0</code> = unlimited. Applied by the relay to new
+        connections within about 10 seconds, no restart needed.
+      </p>
+    </fieldset>
+
+    <fieldset>
       <legend>Queue</legend>
       <label>
         Max delivery attempts

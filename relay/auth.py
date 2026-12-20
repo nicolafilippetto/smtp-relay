@@ -208,6 +208,22 @@ async def verify_smtp_credentials(
         return AuthOutcome(ok=False, reason="Invalid credentials.")
 
 
+async def smtp_account_usable(username: str) -> bool:
+    """True iff `username` may still send: local auth on, account enabled.
+
+    Re-checked on each MAIL FROM, since an SMTP AUTH otherwise stays valid
+    for the lifetime of the connection.
+    """
+    async with session_scope() as session:
+        settings = await session.scalar(select(Settings).where(Settings.id == 1))
+        if settings is None or not settings.smtp_auth_local_enabled:
+            return False
+        account = await session.scalar(
+            select(SmtpAccount).where(SmtpAccount.username == username)
+        )
+    return account is not None and account.is_enabled
+
+
 async def is_sender_authorised(sender: str) -> bool:
     """True iff `sender` is allowed as a From: address.
 

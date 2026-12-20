@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block title %}SMTP TLS — Config{% endblock %}
+{% block content %}
+<h1>Configuration</h1>
+{% with active='tls' %}{% include "_confignav.html" %}{% endwith %}
+
+<section class="card">
+  <h2>SMTP STARTTLS</h2>
+  <p class="small muted">
+    With STARTTLS, SMTP clients can encrypt the connection to the relay, so
+    SMTP AUTH passwords and mail do not cross the network in clear. Changes
+    apply to new connections within about 10 seconds; no restart needed.
+  </p>
+
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  {% if request.query_params.get('saved') %}
+    <p class="flash flash-info">STARTTLS settings saved.</p>
+  {% elif request.query_params.get('stored') %}
+    <p class="flash flash-info">
+      Certificate stored.{% if not row.smtp_tls_enabled %} Enable STARTTLS below to start using it.{% endif %}
+    </p>
+  {% elif request.query_params.get('removed') %}
+    <p class="flash flash-info">Certificate removed; STARTTLS is off.</p>
+  {% endif %}
+
+  <h3>Certificate</h3>
+  {% if info %}
+    <table class="kv">
+      <tr><th>Subject</th><td><code>{{ info.subject }}</code></td></tr>
+      <tr><th>Names</th><td>{{ info.names|join(', ') if info.names else '—' }}</td></tr>
+      <tr><th>Issuer</th><td>
+        <code>{{ info.issuer }}</code>
+        {% if info.self_signed %}<span class="pill">self-signed</span>{% endif %}
+      </td></tr>
+      <tr><th>Valid until</th><td>
+        {{ info.not_after|dt }}
+        {% if info.expired %}
+          <span class="error">expired</span>
+        {% elif info.days_left <= 30 %}
+          <span class="error">{{ info.days_left }} day(s) left</span>
+        {% endif %}
+      </td></tr>
+      <tr><th>SHA-256</th><td><code class="mono small">{{ info.sha256 }}</code></td></tr>
+      <tr><th>Chain</th><td>{{ info.chain_length }} certificate(s)</td></tr>
+    </table>
+    <form method="post" action="/config/tls/remove">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-danger">Remove certificate</button>
+    </form>
+  {% elif info_error %}
+    <p class="error">{{ info_error }}</p>
+  {% else %}
+    <p class="small muted">No certificate configured.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>STARTTLS policy</h2>
+  <form method="post" action="/config/tls/options" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="check">
+      <input type="checkbox" name="smtp_tls_enabled"
+             {% if row.smtp_tls_enabled %}checked{% endif %}>
+      Offer STARTTLS
+    </label>
+    <label class="check">
+      <input type="checkbox" name="smtp_tls_auth_require_tls"
+             {% if row.smtp_tls_auth_require_tls %}checked{% endif %}>
+      Accept SMTP AUTH only after STARTTLS (recommended)
+    </label>
+    <label class="check">
+      <input type="checkbox" name="smtp_tls_require_starttls"
+             {% if row.smtp_tls_require_starttls %}checked{% endif %}>
+      Require STARTTLS from every client, including IP-whitelisted ones
+    </label>
+    <p class="small muted">
+      The last option refuses mail from any device that cannot do TLS (older
+      printers, scanners, scripts): check your clients before turning it on.
+    </p>
+    <div class="row-actions">
+      <button type="submit" class="btn btn-primary">Save</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>{{ 'Replace certificate' if info else 'Add a certificate' }}</h2>
+
+  <h3>Paste a certificate</h3>
+  <p class="small muted">
+    PEM format. Certificate: the server certificate first, then any
+    intermediates. Private key: unencrypted (no passphrase). The key is
+    stored encrypted and is never shown again.
+  </p>
+  <form method="post" action="/config/tls/upload" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>
+      Certificate chain (PEM)
+      <textarea name="cert_pem" rows="8" class="mono" spellcheck="false"
+                placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+    </label>
+    <label>
+      Private key (PEM)
+      <textarea name="key_pem" rows="8" class="mono" spellcheck="false"
+                placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+    </label>
+    <div class="row-actions">
+      <button type="submit" class="btn btn-primary">Store certificate</button>
+    </div>
+  </form>
+
+  <h3>Or generate a self-signed certificate</h3>
+  <p class="small muted">
+    Encrypts the traffic for clients that do not verify the certificate (most
+    devices and scripts on a LAN). Clients that do verify it will refuse a
+    self-signed certificate: use one from your CA for those.
+  </p>
+  <form method="post" action="/config/tls/generate" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="grid grid-2">
+      <label>
+        Host name clients connect to
+        <input type="text" name="hostname" maxlength="253" required
+               placeholder="relay.example.local">
+      </label>
+      <label>
+        Validity
+        <select name="valid_years">
+          {% for y in validity_years %}
+            <option value="{{ y }}" {% if y == default_validity %}selected{% endif %}>{{ y }} year{{ 's' if y > 1 }}</option>
+          {% endfor %}
+        </select>
+      </label>
+    </div>
+    <div class="row-actions">
+      <button type="submit" class="btn">Generate</button>
+    </div>
+  </form>
+</section>
+{% endblock %}

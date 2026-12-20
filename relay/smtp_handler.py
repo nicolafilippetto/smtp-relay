@@ -1,14 +1,15 @@
 """aiosmtpd handler classes.
 
 Wiring:
-  - `RelayAuthenticator` implements the authentication callback used
-    by aiosmtpd's SMTP protocol. Returns AuthResult based on local
-    credentials.
+  - `CaseInsensitiveAuthSMTP` is the SMTP protocol class: case-insensitive
+    AUTH, non-blocking credential checks, connection caps.
+  - `RelayAuthenticator` checks local credentials and returns AuthResult.
   - `RelayHandler` implements the HELO/MAIL/RCPT/DATA hooks. It
     enforces:
-      * ban checks on HELO
+      * ban checks on HELO and MAIL FROM
       * IP whitelist bypass (no AUTH required when source_ip matches)
-      * sender whitelist on MAIL FROM
+      * the authenticated account is still enabled, on every MAIL FROM
+      * sender allow-list on MAIL FROM and on the From:/Sender: headers
       * size limit on DATA
       * enqueue on DATA accept
 
@@ -21,6 +22,9 @@ import asyncio
 import concurrent.futures
 import logging
 import os
+from email.parser import BytesHeaderParser
+from email.policy import compat32
+from email.utils import getaddresses
 from typing import Any
 
 from aiosmtpd.smtp import (
@@ -31,27 +35,6 @@ from aiosmtpd.smtp import (
     Session,
 )
 
-
-class CaseInsensitiveAuthSMTP(SMTP):
-    """SMTP protocol subclass that accepts case-insensitive AUTH mechanism.
-
-    aiosmtpd 1.4.6's `smtp_AUTH` compares the mechanism name with a
-    case-sensitive `in self._auth_methods` check, where the dict keys
-    are uppercase. A client that sends `AUTH login ...` (as
-    Send-MailMessage and SwithMail do on Windows) is rejected with
-    504 even though RFC 5321 requires commands to be case-insensitive.
-
-    Workaround: normalise the mechanism portion of the AUTH command
-    to uppercase before delegating to the parent implementation.
-    """
-
-    async def smtp_AUTH(self, arg):  # type: ignore[override]
-        if arg:
-            parts = arg.split(None, 1)
-            parts[0] = parts[0].upper()
-            arg = " ".join(parts)
-        return await super().smtp_AUTH(arg)
-
 from common.audit import record as audit_record
 from common.db import session_scope
 from common.models import AuditEventType, AuditOutcome
@@ -61,6 +44,7 @@ from .auth import (
     ip_or_user_banned,
     is_ip_whitelisted,
     is_sender_authorised,
+    smtp_account_usable,
     verify_smtp_credentials,
 )
 from .queue_manager import enqueue
@@ -96,6 +80,130 @@ def _auth_tempfail() -> AuthResult:
         handled=False,
         message="454 4.7.0 Temporary authentication failure",
     )
+
+
+class ConnectionLimiter:
+    """Caps concurrent SMTP connections, in total and per source IP.
+
+    Only ever touched from the aiosmtpd controller's event loop (a single
+    thread), so plain counters need no lock. 0 disables a cap. The caps are
+    updated from the UI settings before each new connection (see
+    relay.main), so a change applies to new connections only.
+    """
+
+    def __init__(self, *, max_total: int, max_per_ip: int) -> None:
+        self.max_total = max(0, max_total)
+        self.max_per_ip = max(0, max_per_ip)
+        self._total = 0
+        self._by_ip: dict[str, int] = {}
+
+    def acquire(self, ip: str) -> bool:
+        if self.max_total and self._total >= self.max_total:
+            return False
+        if self.max_per_ip and self._by_ip.get(ip, 0) >= self.max_per_ip:
+            return False
+        self._total += 1
+        self._by_ip[ip] = self._by_ip.get(ip, 0) + 1
+        return True
+
+    def release(self, ip: str) -> None:
+        self._total = max(0, self._total - 1)
+        left = self._by_ip.get(ip, 0) - 1
+        if left > 0:
+            self._by_ip[ip] = left
+        else:
+            self._by_ip.pop(ip, None)
+
+
+class _PendingAuth:
+    """Credentials captured by `CaseInsensitiveAuthSMTP._authenticate`."""
+
+    __slots__ = ("mechanism", "auth_data")
+
+    def __init__(self, mechanism: str, auth_data: Any) -> None:
+        self.mechanism = mechanism
+        self.auth_data = auth_data
+
+
+class CaseInsensitiveAuthSMTP(SMTP):
+    """aiosmtpd SMTP protocol with the relay's extra behaviour.
+
+    1. Case-insensitive AUTH mechanism. aiosmtpd 1.4.6's `smtp_AUTH`
+       compares the mechanism name with a case-sensitive lookup, so a
+       client that sends `AUTH login ...` (as Send-MailMessage and
+       SwithMail do on Windows) is rejected with 504 even though RFC 5321
+       requires commands to be case-insensitive. We upper-case it first.
+
+    2. Non-blocking AUTH. aiosmtpd calls the authenticator synchronously
+       on its event loop, so a bcrypt check plus DB work (up to the 15 s
+       timeout) froze EVERY connection while one AUTH was being checked;
+       a client looping on AUTH could stall the whole relay. Here the
+       built-in PLAIN/LOGIN parsers still run, but `_authenticate` only
+       captures the credentials and the check is awaited off-loop.
+
+    3. Connection caps (total and per source IP) via `ConnectionLimiter`,
+       so one host cannot exhaust sockets/memory with idle connections.
+    """
+
+    def __init__(self, handler, *, limiter: ConnectionLimiter | None = None, **kwargs):
+        super().__init__(handler, **kwargs)
+        self._limiter = limiter
+        self._limit_ip: str | None = None
+        self._refused = False
+
+    # -- 1. case-insensitive AUTH --------------------------------------
+
+    async def smtp_AUTH(self, arg):  # type: ignore[override]
+        if arg:
+            parts = arg.split(None, 1)
+            parts[0] = parts[0].upper()
+            arg = " ".join(parts)
+        return await super().smtp_AUTH(arg)
+
+    # -- 2. non-blocking AUTH ------------------------------------------
+
+    def _authenticate(self, mechanism: str, auth_data: Any) -> Any:  # type: ignore[override]
+        if isinstance(self._authenticator, RelayAuthenticator):
+            return _PendingAuth(mechanism, auth_data)
+        return super()._authenticate(mechanism, auth_data)
+
+    async def _complete_auth(self, result: Any) -> Any:
+        if isinstance(result, _PendingAuth):
+            return await self._authenticator.authenticate(
+                self.session, result.mechanism, result.auth_data
+            )
+        return result
+
+    async def auth_PLAIN(self, _, args):  # type: ignore[override]
+        return await self._complete_auth(await super().auth_PLAIN(_, args))
+
+    async def auth_LOGIN(self, _, args):  # type: ignore[override]
+        return await self._complete_auth(await super().auth_LOGIN(_, args))
+
+    # -- 3. connection caps --------------------------------------------
+
+    def connection_made(self, transport) -> None:  # type: ignore[override]
+        # connection_made runs again after STARTTLS on the same connection:
+        # only the first call takes a slot.
+        if self._limiter is not None and self._limit_ip is None and not self._refused:
+            peer = transport.get_extra_info("peername")
+            ip = peer[0] if peer else ""
+            if not self._limiter.acquire(ip):
+                self._refused = True
+                _log.warning("refusing connection from %s: too many connections", ip)
+                transport.write(b"421 4.7.0 Too many connections, try again later\r\n")
+                transport.close()
+                return
+            self._limit_ip = ip
+        super().connection_made(transport)
+
+    def connection_lost(self, error) -> None:  # type: ignore[override]
+        if self._refused:
+            return
+        if self._limiter is not None and self._limit_ip is not None:
+            self._limiter.release(self._limit_ip)
+            self._limit_ip = None
+        super().connection_lost(error)
 
 
 class RelayAuthenticator:
@@ -136,37 +244,68 @@ class RelayAuthenticator:
     ) -> AuthResult:
         ip = _peer_ip(session)
 
-        if not isinstance(auth_data, LoginPassword):
-            _log.info("AUTH mech=%s rejected: unsupported auth type", mechanism)
+        creds = _credentials(mechanism, auth_data)
+        if creds is None:
             return _auth_invalid()
+        username, password = creds
 
-        try:
-            username = auth_data.login.decode("utf-8", errors="replace")
-            password = auth_data.password.decode("utf-8", errors="replace")
-        except Exception:
-            return _auth_invalid()
-
-        # Run the async DB work in a dedicated loop on a worker thread.
-        # We block the calling (SMTP) thread for the duration but the
-        # parent loop keeps servicing other connections — aiosmtpd's
-        # handler pattern already expects the authenticator to block.
+        # Fallback path only (CaseInsensitiveAuthSMTP uses `authenticate`,
+        # which does not block the event loop).
         future = self._executor.submit(
             _run_auth_check, ip, username, password
         )
         try:
-            outcome = future.result(timeout=15)
+            outcome = future.result(timeout=_AUTH_TIMEOUT_S)
         except Exception as exc:
             _log.exception("auth check crashed: %s", exc)
             # Not the client's fault: answer with a temporary failure
             # (RFC 4954) so it retries instead of treating the
             # credentials as wrong.
             return _auth_tempfail()
+        return _auth_result(outcome, username, ip)
 
-        if outcome.ok:
-            _log.info("AUTH user=%s ip=%s: success", username, ip)
-            return AuthResult(success=True, handled=True, auth_data=username)
-        _log.info("AUTH user=%s ip=%s: failure (%s)", username, ip, outcome.reason)
-        return _auth_invalid()
+    async def authenticate(
+        self, session: Session, mechanism: str, auth_data: Any
+    ) -> AuthResult:
+        """Async variant: awaits the check on a worker thread."""
+        ip = _peer_ip(session)
+        creds = _credentials(mechanism, auth_data)
+        if creds is None:
+            return _auth_invalid()
+        username, password = creds
+        future = self._executor.submit(_run_auth_check, ip, username, password)
+        try:
+            outcome = await asyncio.wait_for(
+                asyncio.wrap_future(future), timeout=_AUTH_TIMEOUT_S
+            )
+        except Exception as exc:
+            _log.exception("auth check crashed: %s", exc)
+            return _auth_tempfail()
+        return _auth_result(outcome, username, ip)
+
+
+_AUTH_TIMEOUT_S = 15
+
+
+def _credentials(mechanism: str, auth_data: Any) -> tuple[str, str] | None:
+    if not isinstance(auth_data, LoginPassword):
+        _log.info("AUTH mech=%s rejected: unsupported auth type", mechanism)
+        return None
+    try:
+        return (
+            auth_data.login.decode("utf-8", errors="replace"),
+            auth_data.password.decode("utf-8", errors="replace"),
+        )
+    except Exception:
+        return None
+
+
+def _auth_result(outcome: Any, username: str, ip: str | None) -> AuthResult:
+    if outcome.ok:
+        _log.info("AUTH user=%s ip=%s: success", username, ip)
+        return AuthResult(success=True, handled=True, auth_data=username)
+    _log.info("AUTH user=%s ip=%s: failure (%s)", username, ip, outcome.reason)
+    return _auth_invalid()
 
 
 def _run_auth_check(ip: str | None, username: str, password: str):
@@ -236,6 +375,12 @@ class RelayHandler:
 
         # Require auth OR a whitelist match.
         if not username and not await is_ip_whitelisted(ip or ""):
+            return "530 5.7.0 Authentication required"
+
+        # An SMTP AUTH lasts for the whole connection: re-check on every
+        # message that the account is still usable, so disabling/deleting
+        # it (or turning local auth off) takes effect on open connections.
+        if username and not await smtp_account_usable(username):
             return "530 5.7.0 Authentication required"
 
         if not await is_sender_authorised(address):
@@ -328,6 +473,29 @@ class RelayHandler:
         if not envelope.rcpt_tos:
             return "554 5.5.1 No recipients"
 
+        # The sender allow-list was checked on MAIL FROM (the envelope), but
+        # recipients see the From:/Sender: headers. Without this check an
+        # allowed envelope sender could carry any other address in From:.
+        header_senders = _header_senders(raw)
+        if header_senders is None:
+            return "554 5.6.0 Malformed From/Sender header"
+        for header_sender in header_senders:
+            if not await is_sender_authorised(header_sender):
+                async with session_scope() as s:
+                    await audit_record(
+                        s,
+                        event_type=AuditEventType.SMTP_RELAY_FAIL,
+                        outcome=AuditOutcome.FAILURE,
+                        source_ip=ip,
+                        username=username,
+                        details={
+                            "reason": "header sender not authorised",
+                            "sender": envelope.mail_from,
+                            "header_sender": header_sender,
+                        },
+                    )
+                return "550 5.7.1 Sender not authorized"
+
         # Rate limit check: counts accepted DATAs in the sliding window.
         # If the cap is hit, refuse with 452 (temporary failure — well-
         # behaved clients will retry after a delay).
@@ -383,6 +551,20 @@ class RelayHandler:
     async def handle_exception(self, error: Exception) -> str:  # pragma: no cover
         _log.exception("SMTP handler error: %s", error)
         return "451 4.3.0 Temporary failure"
+
+
+def _header_senders(raw: bytes) -> list[str] | None:
+    """Addresses in the From: and Sender: headers (None if unparseable)."""
+    try:
+        msg = BytesHeaderParser(policy=compat32).parsebytes(raw)
+        values = [
+            str(v)
+            for name in ("From", "Sender")
+            for v in (msg.get_all(name) or [])
+        ]
+        return [addr for _, addr in getaddresses(values) if addr]
+    except Exception:
+        return None
 
 
 def build_controller_kwargs() -> dict[str, Any]:

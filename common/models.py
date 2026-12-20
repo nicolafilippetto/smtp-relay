@@ -392,6 +392,34 @@ class Settings(Base):
         Integer, nullable=False, default=30
     )
 
+    # Concurrent SMTP connection caps (0 = unlimited). Read by the relay every
+    # few seconds; a connection over the cap gets 421 and is closed.
+    smtp_max_connections: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=200, server_default="200"
+    )
+    smtp_max_connections_per_ip: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=20, server_default="20"
+    )
+
+    # STARTTLS for SMTP clients. The certificate chain is stored as PEM; the
+    # private key is Fernet-encrypted at rest (see common.crypto), like the
+    # Entra client secret and certificate key. Picked up by the relay for
+    # new connections without a restart.
+    smtp_tls_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    # Refuse AUTH until the client has switched to TLS (only while TLS is on).
+    smtp_tls_auth_require_tls: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1"
+    )
+    # Refuse every command but EHLO/STARTTLS/QUIT before TLS, which also
+    # covers IP-whitelisted clients that never AUTH.
+    smtp_tls_require_starttls: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    smtp_tls_cert_pem: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    smtp_tls_key_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
     # Queue retry policy.
     queue_max_attempts: Mapped[int] = mapped_column(
         Integer, nullable=False, default=3

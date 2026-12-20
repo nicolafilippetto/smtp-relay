@@ -9,9 +9,8 @@ on:
     branches: ["main"]
     paths: ["RELEASE"]
 
-permissions:
-  contents: write
-  packages: write
+# Nothing by default: each job asks only for what it needs.
+permissions: {}
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -22,6 +21,8 @@ jobs:
   # ---------------------------------------------------------------------------
   version:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.v.outputs.tag }}
       sem: ${{ steps.v.outputs.sem }}
@@ -29,6 +30,8 @@ jobs:
       major: ${{ steps.v.outputs.major }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Read version
         id: v
         run: |
@@ -46,10 +49,14 @@ jobs:
   windows:
     needs: version
     runs-on: windows-latest
+    permissions:
+      contents: read
     env:
       WINSW_URL: https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -138,11 +145,18 @@ jobs:
   release:
     needs: [version, windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # push the tag, create the GitHub Release
+      packages: write   # push the images to ghcr.io
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+          # The token is passed explicitly to the one step that pushes (the
+          # tag), instead of being left in .git/config for every later step,
+          # including the Docker builds.
+          persist-credentials: false
 
       - name: Login to ghcr.io
         uses: docker/login-action@v4.8.0
@@ -200,6 +214,7 @@ jobs:
       - name: Create and push git tag
         env:
           TAG: ${{ needs.version.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             if [ "$(git rev-parse "$TAG^{commit}")" != "$GITHUB_SHA" ]; then
@@ -211,7 +226,10 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git tag -a "$TAG" -m "Release $TAG"
-            git push origin "$TAG"
+            AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            echo "::add-mask::$AUTH"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" \
+              push origin "refs/tags/$TAG"
           fi
 
       - name: Create GitHub Release

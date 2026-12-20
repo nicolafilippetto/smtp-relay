@@ -33,6 +33,7 @@ from .routers import (
     enterprise_apps as enterprise_apps_router,
     queue as queue_router,
     smtp_accounts as smtp_accounts_router,
+    smtp_tls as smtp_tls_router,
     users as users_router,
 )
 from .templating import render
@@ -99,6 +100,7 @@ def create_app() -> FastAPI:
     app.include_router(config_router.router)
     app.include_router(enterprise_apps_router.router)
     app.include_router(smtp_accounts_router.router)
+    app.include_router(smtp_tls_router.router)
     app.include_router(queue_router.router)
     app.include_router(archive_router.router)
     app.include_router(audit_router.router)
@@ -125,6 +127,10 @@ def create_app() -> FastAPI:
     async def _http_exception(request: Request, exc: StarletteHTTPException):
         if exc.status_code == 401:
             return RedirectResponse("/login", status_code=303)
+        if exc.status_code == 303 and exc.headers and exc.headers.get("Location"):
+            # Raised by require_user to divert a user who must change the
+            # password; only ever a fixed, server-chosen local path.
+            return RedirectResponse(exc.headers["Location"], status_code=303)
         if exc.status_code in (403, 404):
             return render(
                 request,
