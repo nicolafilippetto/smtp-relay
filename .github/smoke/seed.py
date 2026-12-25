@@ -27,7 +27,8 @@ from common.passwords import hash_password
 async def main() -> None:
     async with session_scope() as s:
         admin = await s.scalar(select(User).where(User.username == "admin"))
-        assert admin is not None, "bootstrap did not create the admin user"
+        if admin is None:
+            raise SystemExit("smoke seed: bootstrap did not create the admin user")
         admin.password_hash = hash_password(os.environ["SMOKE_ADMIN_PASSWORD"])
         admin.must_change_password = False
         admin.totp_secret = encrypt_str(os.environ["SMOKE_TOTP_SECRET"])

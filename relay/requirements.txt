@@ -12,6 +12,11 @@ msal==1.40.0
 
 # HTTP client used by the Graph wrapper.
 httpx==0.29.0
+# Transitive (httpx -> httpcore -> h11; uvicorn -> h11), pinned explicitly so
+# builds and dependency scanners agree on the version: h11 < 0.16.0 is
+# affected by CVE-2025-43859 (HTTP request smuggling).
+httpcore==1.0.9
+h11==0.16.0
 
 # ORM + async driver.
 # The [asyncio] extra installs greenlet, which SQLAlchemy's asyncio layer

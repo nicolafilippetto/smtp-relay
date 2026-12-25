@@ -14,7 +14,7 @@ pydantic-settings==2.16.4
 
 # Form / multipart parsing for FastAPI (required for OAuth2PasswordRequestForm
 # and generic <form> POST handling).
-python-multipart==0.0.34
+python-multipart==0.0.37
 
 # Templating + signed cookies + CSRF-capable HMAC signing.
 jinja2==3.1.6
@@ -48,3 +48,8 @@ qrcode==8.3.1
 # Microsoft Graph stack (used by the "test connection" button).
 msal==1.40.0
 httpx==0.29.0
+# Transitive (httpx -> httpcore -> h11; uvicorn -> h11), pinned explicitly so
+# builds and dependency scanners agree on the version: h11 < 0.16.0 is
+# affected by CVE-2025-43859 (HTTP request smuggling).
+httpcore==1.0.9
+h11==0.16.0
