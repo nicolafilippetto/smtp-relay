@@ -86,15 +86,6 @@ def write_eml(
     return path
 
 
-def read_eml(path: str | Path) -> bytes:
-    """Read a single .eml. Path must live inside the archive root."""
-    root = _archive_root().resolve()
-    resolved = Path(path).resolve()
-    if root not in resolved.parents and resolved != root:
-        raise PermissionError("Refusing to read outside the archive root.")
-    return resolved.read_bytes()
-
-
 def effective_retention_days(requested: int) -> int:
     """Clamp a requested retention to the hard floor.
 
