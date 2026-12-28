@@ -1,7 +1,7 @@
 <service>
   <id>smtp-relay-ui</id>
   <name>SMTP Relay - Web UI</name>
-  <description>Admin web panel (uvicorn) served on http://127.0.0.1:8000 (localhost only).</description>
+  <description>Admin web panel (uvicorn), HTTPS on port 8000 by default, reachable from the LAN (private IPs only).</description>
 
   <!-- %BASE% is the folder containing this WinSW exe (the install directory).
        The application bundle lives in the app\ subfolder. -->

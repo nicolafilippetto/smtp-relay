@@ -242,27 +242,17 @@ class RelayAuthenticator:
         mechanism: str,
         auth_data: Any,
     ) -> AuthResult:
-        ip = _peer_ip(session)
-
-        creds = _credentials(mechanism, auth_data)
-        if creds is None:
-            return _auth_invalid()
-        username, password = creds
-
-        # Fallback path only (CaseInsensitiveAuthSMTP uses `authenticate`,
-        # which does not block the event loop).
-        future = self._executor.submit(
-            _run_auth_check, ip, username, password
+        # aiosmtpd's synchronous entry point. It is never reached in practice:
+        # CaseInsensitiveAuthSMTP overrides `_authenticate` and awaits
+        # `authenticate` instead. Waiting for the password check here would
+        # block the event loop (and every other connection), so a caller that
+        # bypasses the async path gets a temporary failure rather than a
+        # blocking check.
+        _log.error(
+            "synchronous AUTH path called (mechanism=%s); refusing with 454",
+            mechanism,
         )
-        try:
-            outcome = future.result(timeout=_AUTH_TIMEOUT_S)
-        except Exception as exc:
-            _log.exception("auth check crashed: %s", exc)
-            # Not the client's fault: answer with a temporary failure
-            # (RFC 4954) so it retries instead of treating the
-            # credentials as wrong.
-            return _auth_tempfail()
-        return _auth_result(outcome, username, ip)
+        return _auth_tempfail()
 
     async def authenticate(
         self, session: Session, mechanism: str, auth_data: Any
@@ -473,6 +463,35 @@ class RelayHandler:
         if not envelope.rcpt_tos:
             return "554 5.5.1 No recipients"
 
+        # Graph's MIME sendMail delivers to every address in To/Cc/Bcc (it has
+        # no SMTP envelope), so the RCPT TO cap alone could be sidestepped by
+        # listing extra recipients only in the headers. Count both.
+        if self._max_recipients:
+            header_rcpts = _header_recipients(raw)
+            if header_rcpts is None:
+                return "554 5.6.0 Malformed To/Cc/Bcc header"
+            unique = {a.casefold() for a in envelope.rcpt_tos}
+            unique.update(a.casefold() for a in header_rcpts)
+            if len(unique) > self._max_recipients:
+                async with session_scope() as s:
+                    await audit_record(
+                        s,
+                        event_type=AuditEventType.SMTP_RELAY_FAIL,
+                        outcome=AuditOutcome.FAILURE,
+                        source_ip=ip,
+                        username=username,
+                        details={
+                            "reason": "too many recipients (envelope + headers)",
+                            "sender": envelope.mail_from,
+                            "recipients": len(unique),
+                            "max": self._max_recipients,
+                        },
+                    )
+                return (
+                    f"550 5.5.3 Too many recipients "
+                    f"(max {self._max_recipients} per message)"
+                )
+
         # The sender allow-list was checked on MAIL FROM (the envelope), but
         # recipients see the From:/Sender: headers. Without this check an
         # allowed envelope sender could carry any other address in From:.
@@ -553,18 +572,24 @@ class RelayHandler:
         return "451 4.3.0 Temporary failure"
 
 
-def _header_senders(raw: bytes) -> list[str] | None:
-    """Addresses in the From: and Sender: headers (None if unparseable)."""
+def _header_addresses(raw: bytes, names: tuple[str, ...]) -> list[str] | None:
+    """Addresses in the named headers (None if the headers are unparseable)."""
     try:
         msg = BytesHeaderParser(policy=compat32).parsebytes(raw)
-        values = [
-            str(v)
-            for name in ("From", "Sender")
-            for v in (msg.get_all(name) or [])
-        ]
+        values = [str(v) for name in names for v in (msg.get_all(name) or [])]
         return [addr for _, addr in getaddresses(values) if addr]
     except Exception:
         return None
+
+
+def _header_senders(raw: bytes) -> list[str] | None:
+    """Addresses in the From: and Sender: headers (None if unparseable)."""
+    return _header_addresses(raw, ("From", "Sender"))
+
+
+def _header_recipients(raw: bytes) -> list[str] | None:
+    """Addresses in the To:, Cc: and Bcc: headers (None if unparseable)."""
+    return _header_addresses(raw, ("To", "Cc", "Bcc"))
 
 
 def build_controller_kwargs() -> dict[str, Any]:

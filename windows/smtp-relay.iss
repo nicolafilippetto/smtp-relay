@@ -104,8 +104,10 @@ Filename: "powershell.exe"; \
 Filename: "{commonappdata}\smtp-relay\FIRST-LOGIN.txt"; \
   Description: "Show the first-login details (admin password)"; \
   Flags: postinstall shellexec nowait skipifsilent; Check: FreshInstall
-; Always offer to open the admin panel (at the chosen / configured web port).
-Filename: "{code:GetPanelUrl}"; Description: "Open the admin panel now"; \
+; Always offer to open the admin panel. install.ps1 has just written panel.url
+; with the configured scheme (https when the panel is reachable from the LAN)
+; and port, on a fresh install and on an upgrade alike.
+Filename: "{app}\panel.url"; Description: "Open the admin panel now"; \
   Flags: postinstall shellexec nowait skipifsilent
 
 [Code]
@@ -130,14 +132,6 @@ function GetUiPort(Param: String): String;
 begin
   if IsUpgrade then Result := '8000'
   else Result := Trim(PortPage.Values[1]);
-end;
-
-function GetPanelUrl(Param: String): String;
-begin
-  { On a fresh install use the chosen web port; on an upgrade default to 8000
-    (install.ps1 still honours whatever is in the existing config.env). }
-  if IsUpgrade then Result := 'http://127.0.0.1:8000'
-  else Result := 'http://127.0.0.1:' + Trim(PortPage.Values[1]);
 end;
 
 procedure InitializeWizard;

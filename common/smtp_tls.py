@@ -184,23 +184,40 @@ def generate_self_signed_server(
     if valid_years not in ALLOWED_VALIDITY_YEARS:
         raise TlsMaterialError("Invalid validity.")
 
-    try:
-        san: x509.GeneralName = x509.IPAddress(ipaddress.ip_address(hostname))
-    except ValueError:
-        san = x509.DNSName(hostname)
+    return generate_self_signed([hostname], days=365 * valid_years)
 
+
+def _general_name(name: str) -> x509.GeneralName:
+    try:
+        return x509.IPAddress(ipaddress.ip_address(name))
+    except ValueError:
+        return x509.DNSName(name)
+
+
+def generate_self_signed(names: list[str], days: int) -> tuple[str, str]:
+    """Self-signed TLS server certificate valid for every name in `names`.
+
+    `names` are host names or IP addresses; the first is also the subject
+    CN. Returns (cert_pem, key_pem), the key as unencrypted PKCS#8.
+    """
+    names = [n for n in dict.fromkeys(n.strip().lower().rstrip(".") for n in names) if n]
+    if not names:
+        raise TlsMaterialError("At least one host name is required.")
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     now = _dt.datetime.now(_dt.timezone.utc)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hostname[:64])])
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, names[0][:64])])
     cert = (
         x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
+        .subject_name(subject)
+        .issuer_name(subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - _dt.timedelta(minutes=5))
-        .not_valid_after(now + _dt.timedelta(days=365 * valid_years))
-        .add_extension(x509.SubjectAlternativeName([san]), critical=False)
+        .not_valid_after(now + _dt.timedelta(days=days))
+        .add_extension(
+            x509.SubjectAlternativeName([_general_name(n) for n in names]),
+            critical=False,
+        )
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
             x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False

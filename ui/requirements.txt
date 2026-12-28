@@ -11,6 +11,9 @@ uvicorn[standard]==0.58.0
 # Pydantic 2 is required by FastAPI 0.136; pinned explicitly for clarity.
 pydantic==2.14.4
 pydantic-settings==2.16.4
+# Transitive via pydantic-settings (we never load .env files: env_file=None);
+# pinned so builds and scanners agree on a patched version.
+python-dotenv==1.2.5
 
 # Form / multipart parsing for FastAPI (required for OAuth2PasswordRequestForm
 # and generic <form> POST handling).
@@ -48,3 +51,8 @@ qrcode==8.3.1
 # Microsoft Graph stack (used by the "test connection" button).
 msal==1.40.0
 httpx==0.29.0
+# Transitive (httpx -> httpcore -> h11; uvicorn -> h11), pinned explicitly so
+# builds and dependency scanners agree on the version: h11 < 0.16.0 is
+# affected by CVE-2025-43859 (HTTP request smuggling).
+httpcore==1.0.9
+h11==0.16.0

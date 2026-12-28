@@ -6,12 +6,14 @@ installs two background **Windows services** from a single installer:
 | Service | What it does | Listens on |
 |---------|--------------|-----------|
 | `smtp-relay-relay` | Accepts SMTP and forwards mail to Microsoft 365 (Graph API) | TCP **2525** |
-| `smtp-relay-ui` | Admin web panel (uvicorn) | **http://127.0.0.1:8000** (localhost only) |
+| `smtp-relay-ui` | Admin web panel (uvicorn) | **https://127.0.0.1:8000**, also from the LAN (private IPs only) |
 
-There is **no nginx and no HTTPS** in this build by design: the panel is
-reachable only from the machine itself, over plain HTTP on loopback. The relay
-and the UI talk only through a shared SQLite database — exactly like the Docker
-deployment.
+There is **no nginx** in this build: uvicorn serves the panel directly over
+**HTTPS**, with a self-signed certificate the service creates on first start
+(see [HTTPS for the admin panel](#https-for-the-admin-panel)). The panel is
+reachable from the machine itself and from the LAN, but rejects any client
+whose IP is not loopback or private. The relay and the UI talk only through a
+shared SQLite database — exactly like the Docker deployment.
 
 > The Docker deployment is unchanged and fully supported. This is an
 > alternative for sites that prefer not to run Docker on Windows.
@@ -28,7 +30,8 @@ deployment.
    you continue if one is already in use.
 4. At the end the installer prints a **temporary admin password** and also saves
    it to `C:\ProgramData\smtp-relay\FIRST-LOGIN.txt`.
-5. Open the panel at the web port you chose (default **http://127.0.0.1:8000**),
+5. Open the panel at the web port you chose (default **https://127.0.0.1:8000**;
+   the browser warns about the self-signed certificate the first time),
    log in as `admin` with that password. You will be required to change the
    password and enrol two-factor authentication (TOTP) on first login.
 6. In the panel, configure your Microsoft 365 (Entra ID) application and your
@@ -147,6 +150,32 @@ database or keys. To remove it too, run from an elevated PowerShell:
 
 ---
 
+## HTTPS for the admin panel
+
+When the panel is reachable from the LAN (the default) it is served over
+HTTPS, so the password, the TOTP code and the session cookie never cross the
+network in clear.
+
+- **Certificate.** On first start the UI service creates a self-signed
+  certificate valid for the computer name, its FQDN, its IP addresses,
+  `localhost` and `127.0.0.1`, and renews it automatically 30 days before it
+  expires (after about 27 months).
+- **Browser warning.** Browsers do not know that certificate and warn the first
+  time. Either continue to the site, or import
+  `C:\ProgramData\smtp-relay\panel-certificate.crt` into *Trusted Root
+  Certification Authorities* on the PCs that open the panel (on a domain, a GPO
+  can do it) to remove the warning. A renewed certificate must be imported
+  again.
+- **Your own certificate.** Set `SMTP_UI_TLS_CERT_FILE` and
+  `SMTP_UI_TLS_KEY_FILE` in `config.env` to PEM files (for example from your
+  internal CA) and restart the UI service.
+- **Upgrading from an HTTP version.** The installer switches the Start-Menu,
+  desktop and tray shortcuts to `https://` automatically. Bookmarks saved in
+  browsers on other PCs still say `http://` and must be changed to `https://`
+  by hand: the old address now returns a connection error.
+- **Turning HTTPS off** (`SMTP_UI_TLS=0`) is possible but not recommended
+  while LAN access is on.
+
 ## Security notes
 
 - The two services run as **LocalSystem**. The installer locks the sensitive
@@ -155,10 +184,12 @@ database or keys. To remove it too, run from an elevated PowerShell:
   mail archive). The directory root, the `logs\` folder and `install-log.txt`
   stay readable. The services' working directory is the admin-only program
   folder, so a standard user cannot plant a DLL in it.
-- The web panel is **loopback-only** (127.0.0.1). To administer it from another
-  machine you would need to add a reverse proxy with HTTPS — not included here.
-- Only the SMTP port (2525) is opened in the firewall, restricted to the
-  Private and Domain profiles. **Never expose the relay directly to the
+- The web panel is served over **HTTPS** and is reachable from the LAN, but
+  answers only clients with a loopback or private IP. Set `SMTP_UI_ALLOW_LAN=0`
+  in `config.env` to keep it on this machine only. Its private key lives in
+  `C:\ProgramData\smtp-relay\tls`, locked to SYSTEM and Administrators.
+- The SMTP port and the web panel port are opened in the firewall, restricted
+  to the Private and Domain profiles. **Never expose the relay directly to the
   internet** (open relays get abused).
 - The application-level protections are identical to the Docker build: admin
   password + TOTP, login throttling, security headers, and secrets encrypted

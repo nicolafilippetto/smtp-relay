@@ -44,7 +44,7 @@ def panel_url() -> str:
     normal user and cannot read the admin-locked config.env, but panel.url lives
     in the program folder and is world-readable.)
     """
-    default = "http://127.0.0.1:8000"
+    default = "https://127.0.0.1:8000"
     try:
         here = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
         for cand in (here.parent.parent / "panel.url", here.parent / "panel.url"):
