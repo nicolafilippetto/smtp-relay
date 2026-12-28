@@ -53,7 +53,11 @@ foreach ($svc in $Services) {
 }
 
 # --- Firewall rule -----------------------------------------------------------
-foreach ($rule in @('SMTP Relay (inbound 2525)', 'SMTP Relay UI (inbound 8000, LAN)')) {
+# Current names (install.ps1) plus the ones older versions created.
+foreach ($rule in @(
+    'SMTP Relay (inbound SMTP)', 'SMTP Relay UI (inbound web, LAN)',
+    'SMTP Relay (inbound 2525)', 'SMTP Relay UI (inbound 8000, LAN)'
+)) {
     Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
 }
 

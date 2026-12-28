@@ -189,12 +189,35 @@ try {
         if ($m) { $UiPort = [int]$Matches[1] }
     }
 
+    # Work out the panel URL (and, when the panel is reachable from the LAN,
+    # create its self-signed HTTPS certificate under $DataDir\tls). The
+    # launcher applies config.env, so this is right on an upgrade too: old
+    # http:// shortcuts become https:// without any manual step.
+    # Lock tls\ to SYSTEM + Administrators BEFORE the private key is written.
+    $tlsSub = Join-Path $DataDir 'tls'
+    New-Item -ItemType Directory -Force -Path $tlsSub | Out-Null
+    Invoke-Native -Exe 'icacls' -Arguments @($tlsSub, '/inheritance:d', '/T', '/C') | Out-Null
+    Invoke-Native -Exe 'icacls' -Arguments @(
+        $tlsSub, '/remove:g', '*S-1-5-32-545', '*S-1-5-11', '/T', '/C'
+    ) | Out-Null
+    $panelUrl = "http://127.0.0.1:$UiPort"
+    $urlOutput = Invoke-Native -Exe $AppExe -Arguments @('panel-url')
+    $urlOutput | ForEach-Object { Write-Host "    $_" }
+    $urlLine = $urlOutput | ForEach-Object { "$_".Trim() } |
+        Where-Object { $_ -match '^https?://[^\s]+$' } | Select-Object -Last 1
+    if ($LASTEXITCODE -eq 0 -and $urlLine) {
+        $panelUrl = $urlLine
+    } else {
+        Write-Host '    Could not determine the panel URL; falling back to HTTP.' -ForegroundColor Yellow
+    }
+
     # Record the web URL for shortcuts and the tray (world-readable; the tray
     # cannot read the admin-locked config.env). 127.0.0.1 keeps the shortcut
-    # working from the machine itself regardless of LAN settings.
+    # working from the machine itself regardless of LAN settings. The UI
+    # service rewrites it on every start, so it follows later config changes.
     Set-Content -Path (Join-Path $InstallDir 'panel.url') -Encoding ASCII -Value @(
         '[InternetShortcut]',
-        "URL=http://127.0.0.1:$UiPort"
+        "URL=$panelUrl"
     )
 
     # --- 4. Migrate + bootstrap ----------------------------------------------
@@ -255,15 +278,15 @@ try {
     }
 
     # --- 8. Tighten ACLs (AFTER migrate + services are running) --------------
-    # Restrict config.env and the data\ subfolder (keys, database, mail archive)
-    # to administrators by REMOVING standard users, without rebuilding the ACL
+    # Restrict config.env, the data\ subfolder (keys, database, mail archive)
+    # and tls\ (the panel's private key) to administrators by REMOVING standard users, without rebuilding the ACL
     # (which broke SQLite). We first convert inherited ACEs to explicit so the
     # removal sticks, then drop BUILTIN\Users (S-1-5-32-545) and Authenticated
     # Users (S-1-5-11). SYSTEM and Administrators keep their existing full
     # access, so the services (LocalSystem) are unaffected. Best-effort.
     Write-Host 'Restricting access to config.env and the data folder...'
     $dataSub = Join-Path $DataDir 'data'
-    foreach ($target in @($dataSub, $ConfigPath)) {
+    foreach ($target in @($dataSub, $tlsSub, $ConfigPath)) {
         Invoke-Native -Exe 'icacls' -Arguments @($target, '/inheritance:d', '/T', '/C') | Out-Null
         Invoke-Native -Exe 'icacls' -Arguments @(
             $target, '/remove:g', '*S-1-5-32-545', '*S-1-5-11', '/T', '/C'
@@ -271,7 +294,16 @@ try {
     }
 
     # --- First-login details -------------------------------------------------
-    $panelUrl = "http://127.0.0.1:$UiPort"
+    $certNote = @()
+    if ($panelUrl -like 'https://*') {
+        $certNote = @(
+            '',
+            'The panel uses a self-signed HTTPS certificate, so the browser shows a',
+            'security warning the first time: continue to the site, or import',
+            "$DataDir\panel-certificate.crt into Trusted Root Certification",
+            'Authorities on the PCs that open the panel to remove the warning.'
+        )
+    }
     if ($tempPassword) {
         $firstLogin = Join-Path $DataDir 'FIRST-LOGIN.txt'
         @(
@@ -282,7 +314,8 @@ try {
             'Username:               admin',
             "Temporary password:     $tempPassword",
             '',
-            "SMTP listener port:     $SmtpPort",
+            "SMTP listener port:     $SmtpPort"
+        ) + $certNote + @(
             '',
             'You will be required to change this password and enrol two-factor',
             'authentication (TOTP) on first login. Delete this file afterwards.'

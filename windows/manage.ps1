@@ -33,7 +33,7 @@ function Get-PanelUrl {
         $line = Get-Content $file | Where-Object { $_ -match '^\s*URL=' } | Select-Object -First 1
         if ($line) { return ($line -replace '^\s*URL=', '').Trim() }
     }
-    return 'http://127.0.0.1:8000'
+    return 'https://127.0.0.1:8000'
 }
 
 # 'status' is read-only and does not require elevation. The others do.

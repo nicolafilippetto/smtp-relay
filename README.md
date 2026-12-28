@@ -247,7 +247,7 @@ same version as the Docker images.
 | Aspect | Docker | Native Windows |
 |--------|--------|----------------|
 | Runs as | 3 containers | 2 Windows services (`smtp-relay-relay`, `smtp-relay-ui`) |
-| Admin panel | HTTPS via nginx | HTTP on the LAN, **restricted to private/loopback IPs** (no nginx) |
+| Admin panel | HTTPS via nginx | HTTPS on the LAN (self-signed certificate by default), **restricted to private/loopback IPs** (no nginx) |
 | Install | `docker compose up -d` | run `smtp-relay-setup.exe` |
 | Data | Docker volume | `C:\ProgramData\smtp-relay` |
 
